@@ -2,7 +2,7 @@ from typing import Generator
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import DBAPIError
 
 from alembic_utils_extended.pg_cron_job import PGCronJob
 from alembic_utils_extended.replaceable_entity import register_entities
@@ -121,7 +121,7 @@ def pg_cron(engine) -> Generator[None, None, None]:
     with engine.begin() as connection:
         try:
             connection.execute(text("create extension if not exists pg_cron"))
-        except (ProgrammingError, OperationalError) as exc:
+        except DBAPIError as exc:
             pytest.skip(f"pg_cron is not available on the test Postgres instance: {exc}")
     yield
     with engine.begin() as connection:
