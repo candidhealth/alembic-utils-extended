@@ -121,7 +121,8 @@ class PGCronJob(ReplaceableEntity):
         if schema not in (CRON_SCHEMA, "%"):
             return []
 
-        sql = sql_text("""
+        sql = sql_text(
+            """
             select
                 jobname,
                 schedule,
@@ -133,7 +134,8 @@ class PGCronJob(ReplaceableEntity):
                 cron.job
             where
                 jobname is not null
-            """)
+            """
+        )
         rows = sess.execute(sql).fetchall()
         return [
             cls(
