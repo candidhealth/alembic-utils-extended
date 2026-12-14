@@ -35,22 +35,28 @@ def test_identity_ignores_everything_but_signature() -> None:
 def test_definition_changes_when_any_field_changes() -> None:
     base_definition = TEST_JOB.definition
 
-    assert PGCronJob(
-        signature=TEST_JOB.signature,
-        schedule="0 1 * * *",
-        command=TEST_JOB.command,
-        database=TEST_JOB.database,
-        username=TEST_JOB.username,
-    ).definition != base_definition
+    assert (
+        PGCronJob(
+            signature=TEST_JOB.signature,
+            schedule="0 1 * * *",
+            command=TEST_JOB.command,
+            database=TEST_JOB.database,
+            username=TEST_JOB.username,
+        ).definition
+        != base_definition
+    )
 
-    assert PGCronJob(
-        signature=TEST_JOB.signature,
-        schedule=TEST_JOB.schedule,
-        command=TEST_JOB.command,
-        database=TEST_JOB.database,
-        username=TEST_JOB.username,
-        active=False,
-    ).definition != base_definition
+    assert (
+        PGCronJob(
+            signature=TEST_JOB.signature,
+            schedule=TEST_JOB.schedule,
+            command=TEST_JOB.command,
+            database=TEST_JOB.database,
+            username=TEST_JOB.username,
+            active=False,
+        ).definition
+        != base_definition
+    )
 
 
 def test_to_sql_statement_create_or_replace_calls_schedule_in_database() -> None:

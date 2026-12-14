@@ -69,9 +69,7 @@ class PGCronJob(ReplaceableEntity):
         )
 
     def _schedule_statement(self) -> TextClause:
-        return sql_text(
-            "SELECT cron.schedule_in_database(:job_name, :schedule, :command, :database, :username, :active)"
-        ).bindparams(
+        return sql_text("SELECT cron.schedule_in_database(:job_name, :schedule, :command, :database, :username, :active)").bindparams(
             job_name=self.signature,
             schedule=self.schedule,
             command=self.command,
@@ -123,8 +121,7 @@ class PGCronJob(ReplaceableEntity):
         if schema not in (CRON_SCHEMA, "%"):
             return []
 
-        sql = sql_text(
-            """
+        sql = sql_text("""
             select
                 jobname,
                 schedule,
@@ -136,8 +133,7 @@ class PGCronJob(ReplaceableEntity):
                 cron.job
             where
                 jobname is not null
-            """
-        )
+            """)
         rows = sess.execute(sql).fetchall()
         return [
             cls(
