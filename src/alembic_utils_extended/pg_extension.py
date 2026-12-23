@@ -16,6 +16,9 @@ from alembic_utils_extended.statement import (
 class PGExtension(ReplaceableEntity):
     """A PostgreSQL Extension compatible with `alembic revision --autogenerate`
 
+    Emits idempotent `CREATE EXTENSION IF NOT EXISTS` and `DROP EXTENSION IF EXISTS`
+    statements so migrations remain safe when extensions are pre-installed or already absent.
+
     **Parameters:**
 
     * **schema** - *str*: A SQL schema name
@@ -32,13 +35,13 @@ class PGExtension(ReplaceableEntity):
         self.definition: str = f"{self.__class__.__name__}: {self.schema} {self.signature}"
 
     def to_sql_statement_create(self) -> Generator[TextClause, None, None]:
-        """Generates a SQL "create extension" statement"""
-        yield sql_text(f'CREATE EXTENSION "{self.signature}" WITH SCHEMA {self.literal_schema};')
+        """Generates a SQL "create extension if not exists" statement"""
+        yield sql_text(f'CREATE EXTENSION IF NOT EXISTS "{self.signature}" WITH SCHEMA {self.literal_schema};')
 
-    def to_sql_statement_drop(self, cascade=False) -> Generator[TextClause, None, None]:
-        """Generates a SQL "drop extension" statement"""
-        cascade = "CASCADE" if cascade else ""
-        yield sql_text(f'DROP EXTENSION "{self.signature}" {cascade}')
+    def to_sql_statement_drop(self, cascade: bool = False) -> Generator[TextClause, None, None]:
+        """Generates a SQL "drop extension if exists" statement"""
+        cascade_clause = " CASCADE" if cascade else ""
+        yield sql_text(f'DROP EXTENSION IF EXISTS "{self.signature}"{cascade_clause}')
 
     def to_sql_statement_create_or_replace(self) -> Generator[TextClause, None, None]:
         """Generates SQL equivalent to "create or replace" statement"""
