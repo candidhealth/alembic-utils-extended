@@ -38,6 +38,19 @@ def compare_check_constraints(
     upgrade_ops: ops.UpgradeOps,
     _schemas: list[str | None],
 ) -> None:
+    """Compare declared check constraints against the database for existing tables.
+
+    Tables that do not yet exist in the database are skipped: stock Alembic emits
+    their ``CheckConstraint`` definitions inline inside ``op.create_table(...)``,
+    and ``op.drop_table(...)`` drops them on downgrade, so emitting standalone
+    ``CreateCheckConstraintOp`` / ``DropConstraintOp`` operations would duplicate
+    them (or fail with ``UndefinedTable`` when table autogeneration is filtered).
+
+    Table existence is checked against the database rather than inspecting
+    ``upgrade_ops.ops`` for ``CreateTableOp``, because on Alembic >= 1.18 this
+    comparator runs at ``MEDIUM`` priority before Alembic's built-in table
+    comparator, when ``upgrade_ops.ops`` does not yet contain ``CreateTableOp``.
+    """
     if not autogen_context.opts.get("compare_check_constraints"):
         return
 
@@ -49,16 +62,22 @@ def compare_check_constraints(
 
     observed_schemas: set[str | None] = {table.schema for table in target_metadata.tables.values()}
 
-    for schema_to_use in observed_schemas:
+    for schema_to_use in sorted(observed_schemas, key=lambda s: (s is not None, s or "")):
+        existing_tables = set(inspector.get_table_names(schema=schema_to_use))
 
-        model_constraints = _get_model_check_constraints(target_metadata, schema_to_use)
-        db_constraints = _get_database_check_constraints(inspector, target_metadata, schema_to_use)
+        model_constraints = [c for c in _get_model_check_constraints(target_metadata, schema_to_use) if c["table_name"] in existing_tables]
+        db_constraints = _get_database_check_constraints(
+            inspector,
+            target_metadata,
+            schema_to_use,
+            existing_tables=existing_tables,
+        )
 
         model_constraint_names = {(c["table_name"], c["name"]) for c in model_constraints}
         db_constraint_names = {(c["table_name"], c["name"]) for c in db_constraints}
 
-        constraints_to_create = model_constraint_names - db_constraint_names
-        constraints_to_drop = db_constraint_names - model_constraint_names
+        constraints_to_create = sorted(model_constraint_names - db_constraint_names)
+        constraints_to_drop = sorted(db_constraint_names - model_constraint_names)
 
         for table_name, constraint_name in constraints_to_create:
             constraint_info = next(c for c in model_constraints if c["table_name"] == table_name and c["name"] == constraint_name)
@@ -139,11 +158,14 @@ def _get_database_check_constraints(
     inspector: Inspector,
     metadata,
     schema: str | None,
+    existing_tables: set[str] | None = None,
 ) -> list[dict[str, str]]:
     constraints = []
 
     for table in metadata.tables.values():
         if table.schema != schema:
+            continue
+        if existing_tables is not None and table.name not in existing_tables:
             continue
 
         enum_constraint_names = _get_enum_constraint_names(table)
