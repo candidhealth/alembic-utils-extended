@@ -51,8 +51,11 @@ def compare_check_constraints(
 
     for schema_to_use in observed_schemas:
 
-        model_constraints = _get_model_check_constraints(target_metadata, schema_to_use)
         db_constraints = _get_database_check_constraints(inspector, target_metadata, schema_to_use)
+        if db_constraints is None:
+            return
+
+        model_constraints = _get_model_check_constraints(target_metadata, schema_to_use)
 
         model_constraint_names = {(c["table_name"], c["name"]) for c in model_constraints}
         db_constraint_names = {(c["table_name"], c["name"]) for c in db_constraints}
@@ -139,7 +142,8 @@ def _get_database_check_constraints(
     inspector: Inspector,
     metadata,
     schema: str | None,
-) -> list[dict[str, str]]:
+) -> list[dict[str, str]] | None:
+    """Return reflected check constraints for ``schema``, or ``None`` if unsupported by the dialect."""
     constraints = []
 
     for table in metadata.tables.values():
@@ -152,8 +156,8 @@ def _get_database_check_constraints(
         try:
             db_constraints = inspector.get_check_constraints(table.name, schema=schema)
         except NotImplementedError:
-            logger.warning("Database dialect does not support get_check_constraints. " "Check constraint autogenerate is not available.")
-            return []
+            logger.warning("Database dialect does not support get_check_constraints. Check constraint autogenerate is not available.")
+            return None
         # This may occur when the table is being generated in the current migration.
         except NoSuchTableError:
             continue

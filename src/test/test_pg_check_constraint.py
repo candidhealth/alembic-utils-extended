@@ -1,3 +1,6 @@
+import logging
+from types import SimpleNamespace
+
 import pytest
 from alembic.operations import ops
 from sqlalchemy import (
@@ -13,8 +16,10 @@ from sqlalchemy import (
 from alembic_utils_extended.pg_check_constraint import (
     _constraint_columns_exist_in_metadata,
     _constraint_columns_exist_on_table,
+    _get_database_check_constraints,
     _get_enum_constraint_names,
     _render_create_check_constraint,
+    compare_check_constraints,
 )
 from alembic_utils_extended.testbase import (
     TEST_VERSIONS_ROOT,
@@ -421,3 +426,63 @@ def test_table_not_in_database_does_not_error(engine) -> None:
         target_metadata=metadata,
         compare_check_constraints=True,
     )
+
+
+def test_get_database_check_constraints_returns_none_when_unsupported() -> None:
+    metadata = MetaData()
+    Table(
+        "test_table",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("amount", Integer),
+        CheckConstraint("amount >= 0", name="ck_test_table_amount_positive"),
+    )
+
+    class _UnsupportedInspector:
+        def get_check_constraints(self, table_name: str, schema: str | None = None):
+            raise NotImplementedError
+
+    result = _get_database_check_constraints(_UnsupportedInspector(), metadata, None)
+    assert result is None
+
+
+def test_unsupported_dialect_emits_no_check_constraint_ops(caplog) -> None:
+    metadata = MetaData()
+    Table(
+        "orders",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("amount", Integer),
+        CheckConstraint("amount >= 0", name="ck_orders_amount_positive"),
+    )
+    Table(
+        "dev_orders",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("amount", Integer),
+        CheckConstraint("amount >= 0", name="ck_dev_orders_amount_positive"),
+        schema="DEV",
+    )
+
+    calls = 0
+
+    class _UnsupportedInspector:
+        def get_check_constraints(self, table_name: str, schema: str | None = None):
+            nonlocal calls
+            calls += 1
+            raise NotImplementedError
+
+    autogen_context = SimpleNamespace(
+        opts={"compare_check_constraints": True},
+        inspector=_UnsupportedInspector(),
+        metadata=metadata,
+    )
+    upgrade_ops = ops.UpgradeOps(ops=[])
+
+    with caplog.at_level(logging.WARNING, logger="alembic_utils_extended.pg_check_constraint"):
+        compare_check_constraints(autogen_context, upgrade_ops, [])
+
+    assert upgrade_ops.ops == []
+    assert calls == 1
+    assert len(caplog.records) == 1
+    assert "does not support get_check_constraints" in caplog.records[0].message
