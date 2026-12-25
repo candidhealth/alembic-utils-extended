@@ -1,4 +1,6 @@
 import pytest
+from alembic.autogenerate.api import AutogenContext
+from alembic.migration import MigrationContext
 from alembic.operations import ops
 from sqlalchemy import (
     CheckConstraint,
@@ -7,8 +9,11 @@ from sqlalchemy import (
     Integer,
     MetaData,
     Table,
+    inspect,
     text,
 )
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql.elements import conv
 
 from alembic_utils_extended.pg_check_constraint import (
     _constraint_columns_exist_in_metadata,
@@ -420,4 +425,195 @@ def test_table_not_in_database_does_not_error(engine) -> None:
         },
         target_metadata=metadata,
         compare_check_constraints=True,
+    )
+
+
+def test_create_check_constraint_with_naming_convention(engine) -> None:
+    metadata = MetaData(naming_convention={"ck": "ck_%(table_name)s_%(constraint_name)s"})
+    Table(
+        "test_table",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("amount", Integer),
+        CheckConstraint("amount >= 0", name="amount_positive"),
+    )
+
+    with engine.begin() as connection:
+        metadata.create_all(connection)
+
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE test_table DROP CONSTRAINT ck_test_table_amount_positive"))
+
+    run_alembic_command(
+        engine=engine,
+        command="revision",
+        command_kwargs={
+            "autogenerate": True,
+            "rev_id": "1",
+            "message": "create_check_nc",
+        },
+        target_metadata=metadata,
+        compare_check_constraints=True,
+    )
+
+    migration_contents = (TEST_VERSIONS_ROOT / "1_create_check_nc.py").read_text()
+
+    assert "op.create_check_constraint(op.f('ck_test_table_amount_positive')" in migration_contents
+    assert "op.drop_constraint(op.f('ck_test_table_amount_positive')" in migration_contents
+
+    run_alembic_command(
+        engine=engine,
+        command="upgrade",
+        command_kwargs={"revision": "head"},
+        target_metadata=metadata,
+    )
+
+    with engine.connect() as connection:
+        db_names = {c["name"] for c in inspect(connection).get_check_constraints("test_table")}
+    assert db_names == {"ck_test_table_amount_positive"}
+
+    # Must report no drift (not double-applied ck_test_table_ck_test_table_amount_positive)
+    run_alembic_command(
+        engine=engine,
+        command="check",
+        command_kwargs={},
+        target_metadata=metadata,
+        compare_check_constraints=True,
+    )
+
+    run_alembic_command(
+        engine=engine,
+        command="downgrade",
+        command_kwargs={"revision": "base"},
+        target_metadata=metadata,
+    )
+
+    with engine.connect() as connection:
+        db_names = {c["name"] for c in inspect(connection).get_check_constraints("test_table")}
+    assert db_names == set()
+
+
+def test_drop_check_constraint_with_naming_convention(engine) -> None:
+    metadata = MetaData(naming_convention={"ck": "ck_%(table_name)s_%(constraint_name)s"})
+    Table(
+        "test_table",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("amount", Integer),
+    )
+
+    with engine.begin() as connection:
+        metadata.create_all(connection)
+
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE test_table ADD CONSTRAINT ck_test_table_extra CHECK (amount < 1000)"))
+
+    run_alembic_command(
+        engine=engine,
+        command="revision",
+        command_kwargs={
+            "autogenerate": True,
+            "rev_id": "1",
+            "message": "drop_check_nc",
+        },
+        target_metadata=metadata,
+        compare_check_constraints=True,
+    )
+
+    migration_contents = (TEST_VERSIONS_ROOT / "1_drop_check_nc.py").read_text()
+
+    assert "op.drop_constraint(op.f('ck_test_table_extra')" in migration_contents
+    assert "op.create_check_constraint(op.f('ck_test_table_extra')" in migration_contents
+
+    run_alembic_command(
+        engine=engine,
+        command="upgrade",
+        command_kwargs={"revision": "head"},
+        target_metadata=metadata,
+    )
+
+    with engine.connect() as connection:
+        db_names = {c["name"] for c in inspect(connection).get_check_constraints("test_table")}
+    assert db_names == set()
+
+    run_alembic_command(
+        engine=engine,
+        command="check",
+        command_kwargs={},
+        target_metadata=metadata,
+        compare_check_constraints=True,
+    )
+
+    run_alembic_command(
+        engine=engine,
+        command="downgrade",
+        command_kwargs={"revision": "base"},
+        target_metadata=metadata,
+    )
+
+    with engine.connect() as connection:
+        db_names = {c["name"] for c in inspect(connection).get_check_constraints("test_table")}
+    assert db_names == {"ck_test_table_extra"}
+
+
+def test_check_constraint_class_key_naming_convention(engine) -> None:
+    metadata = MetaData(naming_convention={CheckConstraint: "ck_%(table_name)s_%(constraint_name)s"})
+    Table(
+        "test_table",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("amount", Integer),
+        CheckConstraint("amount >= 0", name="amount_positive"),
+    )
+
+    with engine.begin() as connection:
+        metadata.create_all(connection)
+
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE test_table DROP CONSTRAINT ck_test_table_amount_positive"))
+
+    run_alembic_command(
+        engine=engine,
+        command="revision",
+        command_kwargs={
+            "autogenerate": True,
+            "rev_id": "1",
+            "message": "create_check_cls_nc",
+        },
+        target_metadata=metadata,
+        compare_check_constraints=True,
+    )
+
+    migration_contents = (TEST_VERSIONS_ROOT / "1_create_check_cls_nc.py").read_text()
+    assert "op.create_check_constraint(op.f('ck_test_table_amount_positive')" in migration_contents
+
+    run_alembic_command(
+        engine=engine,
+        command="upgrade",
+        command_kwargs={"revision": "head"},
+        target_metadata=metadata,
+    )
+    run_alembic_command(
+        engine=engine,
+        command="downgrade",
+        command_kwargs={"revision": "base"},
+        target_metadata=metadata,
+    )
+
+
+def test_renderer_wraps_conv_name_with_alembic_prefix() -> None:
+    dialect = postgresql.dialect()
+    mc = MigrationContext.configure(dialect=dialect)
+    ac_custom = AutogenContext(mc, opts={"alembic_module_prefix": "alembic_op."})
+
+    op = ops.CreateCheckConstraintOp(
+        constraint_name=conv("ck_users_amount_pos"),
+        table_name="users",
+        condition="amount >= 0",
+    )
+
+    assert _render_create_check_constraint(None, op) == "op.create_check_constraint(op.f('ck_users_amount_pos'), 'users', 'amount >= 0')"
+    assert (
+        _render_create_check_constraint(ac_custom, op)
+        == "alembic_op.create_check_constraint(alembic_op.f('ck_users_amount_pos'), 'users', 'amount >= 0')"
     )
