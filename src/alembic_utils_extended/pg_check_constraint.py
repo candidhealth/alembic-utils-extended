@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from alembic.autogenerate import comparators, renderers
 from alembic.autogenerate.api import AutogenContext
@@ -8,18 +9,82 @@ from alembic.operations import ops
 from sqlalchemy import CheckConstraint, Enum
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import NoSuchTableError
+from sqlalchemy.sql.elements import TextClause
 
 logger = logging.getLogger(__name__)
 
 
+def _constraint_name_or_none(name: object) -> str | None:
+    """Normalize SQLAlchemy constraint names, treating ``_NONE_NAME`` as ``None``."""
+    return name if isinstance(name, str) else None
+
+
+def _should_create_constraint(
+    constraint: CheckConstraint,
+    autogen_context: AutogenContext | None,
+) -> bool:
+    """Return False when SQLAlchemy's dialect rules suppress DDL emission.
+
+    For example, ``Enum(..., native_enum=True, create_constraint=True)`` and
+    ``Boolean(create_constraint=True)`` attach type-bound ``CheckConstraint``
+    objects whose ``_create_rule`` returns ``False`` on PostgreSQL because
+    PostgreSQL supports native enums and booleans. Similarly, constraints gated
+    with ``.ddl_if(...)`` for another dialect are skipped.
+    """
+    if autogen_context is None:
+        return True
+    dialect = getattr(autogen_context, "dialect", None)
+    if dialect is None:
+        return True
+    ddl_compiler = dialect.ddl_compiler(dialect, None)
+    should_create = getattr(constraint, "_should_create_for_compiler", None)
+    if should_create is not None:
+        return bool(should_create(ddl_compiler))
+    create_rule = getattr(constraint, "_create_rule", None)
+    if create_rule is not None:
+        return bool(create_rule(ddl_compiler))
+    return True
+
+
+def _render_check_constraint_condition(
+    condition: Any,
+    autogen_context: AutogenContext | None,
+) -> str:
+    """Render a check constraint condition as a standalone SQL expression string.
+
+    Plain strings and unbound ``TextClause`` objects are returned verbatim so
+    raw SQL (including ``%`` modulo / ``LIKE`` patterns and PostgreSQL type
+    casts) is preserved as written. SQLAlchemy ``ColumnElement`` expressions
+    and bound ``TextClause`` objects are compiled with ``literal_binds=True``
+    and ``include_table=False`` via Alembic's ``render_ddl_sql_expr``,
+    unescaping ``%%`` produced for pyformat DBAPIs (e.g. psycopg2) so the
+    rendered migration string is not double-escaped on execution.
+    """
+    if isinstance(condition, TextClause) and not condition._bindparams:
+        return str(condition)
+    if not hasattr(condition, "compile"):
+        return str(condition)
+
+    migration_context = getattr(autogen_context, "migration_context", None)
+    impl = getattr(migration_context, "impl", None)
+    if impl is not None:
+        sqltext: str = impl.render_ddl_sql_expr(condition)
+        dialect = getattr(impl, "dialect", None)
+        if dialect is not None and getattr(getattr(dialect, "identifier_preparer", None), "_double_percents", False):
+            sqltext = sqltext.replace("%%", "%")
+        return sqltext
+
+    return str(condition.compile(compile_kwargs={"literal_binds": True, "include_table": False}))
+
+
 def _render_create_check_constraint(
-    autogen_context: AutogenContext,
+    autogen_context: AutogenContext | None,
     op: ops.CreateCheckConstraintOp,
 ) -> str:
     args = [
         repr(op.constraint_name),
         repr(op.table_name),
-        repr(str(op.condition)),
+        repr(_render_check_constraint_condition(op.condition, autogen_context)),
     ]
     if op.schema:
         args.append(f"schema={op.schema!r}")
@@ -38,6 +103,13 @@ def compare_check_constraints(
     upgrade_ops: ops.UpgradeOps,
     _schemas: list[str | None],
 ) -> None:
+    """Autogenerate check constraint diffs by identity ``(table_name, constraint_name)``.
+
+    Expression changes under an existing constraint name are not detected; rename
+    the constraint to emit a drop + create pair. Supports both raw SQL strings
+    and SQLAlchemy expression-based check constraints (including named
+    non-native ``Enum(..., native_enum=False, create_constraint=True)``).
+    """
     if not autogen_context.opts.get("compare_check_constraints"):
         return
 
@@ -51,7 +123,7 @@ def compare_check_constraints(
 
     for schema_to_use in observed_schemas:
 
-        model_constraints = _get_model_check_constraints(target_metadata, schema_to_use)
+        model_constraints = _get_model_check_constraints(target_metadata, schema_to_use, autogen_context)
         db_constraints = _get_database_check_constraints(inspector, target_metadata, schema_to_use)
 
         model_constraint_names = {(c["table_name"], c["name"]) for c in model_constraints}
@@ -98,7 +170,11 @@ def compare_check_constraints(
             upgrade_ops.ops.append(drop_op)
 
 
-def _get_model_check_constraints(metadata, schema: str | None) -> list[dict[str, str]]:
+def _get_model_check_constraints(
+    metadata,
+    schema: str | None,
+    autogen_context: AutogenContext | None = None,
+) -> list[dict[str, str]]:
     constraints = []
 
     for table in metadata.tables.values():
@@ -107,7 +183,17 @@ def _get_model_check_constraints(metadata, schema: str | None) -> list[dict[str,
 
         for constraint in table.constraints:
             if isinstance(constraint, CheckConstraint):
-                if constraint.name is None:
+                if not _should_create_constraint(constraint, autogen_context):
+                    continue
+
+                constraint_name = _constraint_name_or_none(constraint.name)
+                if constraint_name is None:
+                    if getattr(constraint, "_type_bound", False):
+                        # Unnamed type-bound constraints (e.g. ``Enum("a", "b",
+                        # native_enum=False, create_constraint=True)``) are auto-named
+                        # ``{table}_{column}_check`` by PostgreSQL and ignored on the
+                        # database side by ``_get_enum_constraint_names``.
+                        continue
                     raise ValueError(
                         f"Unnamed check constraint on table '{table.name}'. "
                         f"All check constraints must have a name for autogenerate support. "
@@ -117,17 +203,17 @@ def _get_model_check_constraints(metadata, schema: str | None) -> list[dict[str,
                 if not _constraint_columns_exist_on_table(constraint, table):
                     if not _constraint_columns_exist_in_metadata(constraint, metadata):
                         raise ValueError(
-                            f"Check constraint '{constraint.name}' on table '{table.name}' "
+                            f"Check constraint '{constraint_name}' on table '{table.name}' "
                             f"references columns that do not exist in any table. "
                             f"Constraint: {constraint.sqltext}"
                         )
                     continue
 
-                sqltext = str(constraint.sqltext)
+                sqltext = _render_check_constraint_condition(constraint.sqltext, autogen_context)
                 constraints.append(
                     {
                         "table_name": table.name,
-                        "name": constraint.name,
+                        "name": constraint_name,
                         "sqltext": sqltext,
                     }
                 )
@@ -187,8 +273,10 @@ def _get_enum_constraint_names(table) -> set[str]:
 def _get_manual_check_constraint_names(table) -> set[str]:
     constraint_names = set()
     for constraint in table.constraints:
-        if isinstance(constraint, CheckConstraint) and constraint.name is not None:
-            constraint_names.add(constraint.name)
+        if isinstance(constraint, CheckConstraint):
+            constraint_name = _constraint_name_or_none(constraint.name)
+            if constraint_name is not None:
+                constraint_names.add(constraint_name)
     return constraint_names
 
 
